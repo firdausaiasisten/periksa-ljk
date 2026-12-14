@@ -1645,7 +1645,7 @@ const script = src => new Promise((res, rej) => document.head.append(h('script',
 async function pdfPages(file) {
   const base = window.PWA ? window.PWA.pdfBase : 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/';
   if (!window.pdfjsLib) { await script(base + 'pdf.worker.min.js'); await script(base + 'pdf.min.js'); }
-  const doc = await window.pdfjsLib.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
+  const doc = await window.pdfjsLib.getDocument({ data: new Uint8Array(await file.arrayBuffer()), isEvalSupported: false }).promise;
   return Array.from({ length: doc.numPages }, (_, i) => ({ name: `${file.name} hal. ${i + 1}`, async canvas() {
     const page = await doc.getPage(i + 1), v1 = page.getViewport({ scale: 1 });
     const vp = page.getViewport({ scale: 2400 / Math.max(v1.width, v1.height) }), c = h('canvas');
