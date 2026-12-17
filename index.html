@@ -196,6 +196,8 @@ nav button[aria-selected=true] svg{background:none}
 #scanner video,#scanner svg{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
 #scanner polygon{fill:none;stroke:#ffcb6b;stroke-width:4;vector-effect:non-scaling-stroke}
 #scanner[data-state=tahan] polygon{stroke:#5fd39a;fill:#5fd39a22}
+#scanner[data-state=gelap] polygon,#scanner[data-state=silau] polygon{stroke:#ff8a86}
+#scanner[data-state=gelap] #scanTorch:not([aria-pressed=true]){outline:3px solid #ffcb6b;outline-offset:2px;font-weight:700}
 #scanner p{margin:0;text-align:center;min-height:3em}
 #scanner .row{display:flex;gap:8px;margin:0}
 #scanner button{flex:1;min-height:52px}
@@ -1114,6 +1116,8 @@ const HINT = {
   cari: 'Arahkan ke lembar. Keempat kotak hitam di sudut harus terlihat.',
   dekat: 'Dekatkan kamera sampai lembar memenuhi layar.',
   kode: 'Lembar terlihat, tetapi kodenya tidak cocok dengan ujian ini. Periksa pilihan ujian.',
+  gelap: 'Terlalu gelap. Nyalakan lampu atau pindah ke tempat yang lebih terang.',
+  silau: 'Ada silau. Miringkan HP sedikit atau geser lembar dari cahaya.',
   tahan: 'Tahan, jangan bergerak…',
   ganti: 'Tersimpan. Ganti dengan lembar berikutnya, kamera menjepret otomatis.'
 };
@@ -1170,6 +1174,13 @@ P.scan = async ({ layout, gray, onShot, wait }) => {
   }
   const small = el('canvas');
   small.getContext('2d', { willReadFrequently: true });
+  /* terang rata-rata dan bagian yang silau, dari cuplikan jarang */
+  const light = () => {
+    const d = small.getContext('2d').getImageData(0, 0, small.width, small.height).data;
+    let sum = 0, hot = 0, n = 0;
+    for (let i = 0; i < d.length; i += 64) { const v = (d[i] * 3 + d[i + 1] * 6 + d[i + 2]) / 10; sum += v; if (v > 250) hot++; n++; }
+    return { mean: sum / n, hot: hot / n };
+  };
   const tick = () => {
     if (closed) return;
     const vw = video.videoWidth, vh = video.videoHeight;
@@ -1190,6 +1201,7 @@ P.scan = async ({ layout, gray, onShot, wait }) => {
         steady = state !== 'tahan' ? 0 : still ? steady + 1 : 1;
         last = pts;
       } else { poly.setAttribute('points', ''); last = null; steady = 0; armed = true; }
+      if (state === 'cari') { const l = light(); if (l.mean < 55) state = 'gelap'; else if (l.hot > 0.25) state = 'silau'; }
       if (!armed && state === 'tahan') state = 'ganti';
       box.dataset.state = state;
       if (hint.textContent !== HINT[state]) hint.textContent = HINT[state];
