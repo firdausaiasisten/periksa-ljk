@@ -1,5 +1,5 @@
 /* menyimpan seluruh aplikasi agar jalan tanpa internet */
-const CACHE = 'periksaljk-cb1274f0b4';
+const CACHE = 'periksaljk-6523f188bc';
 const FILES = ["./", "apple-touch-icon.png", "icon-192.png", "icon-512.png", "icon-maskable-512.png", "manifest.webmanifest", "pdfjs/pdf.min.js", "pdfjs/pdf.worker.min.js"];
 self.addEventListener('install', e => e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES.map(f => new Request(f, { cache: 'reload' }))))));
 self.addEventListener('activate', e => e.waitUntil(caches.keys()
