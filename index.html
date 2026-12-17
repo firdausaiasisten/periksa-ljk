@@ -260,7 +260,7 @@ function frame(exam) {
   const text = (x, y, t, size, o = {}) => ops.push({ k: 'text', x, y, t, size, ...o });
   const rect = (x, y, w, h, o = {}) => ops.push({ k: 'rect', x, y, w, h, ...o });
   const line = (x1, y1, x2, y2, width = 0.25) => ops.push({ k: 'line', x1, y1, x2, y2, width });
-  const box = (sec, q, o, x, y, w, h, label) => { boxes.push({ sec, q, o, x, y, w, h }); rect(x, y, w, h, { lw: 0.4 }); if (label) text(x + w / 2, y + h / 2, label, Math.min(3.2, h * 0.45), { align: 'center', color: '#c4c4c4' }); };
+  const box = (sec, q, o, x, y, w, h, label) => { boxes.push({ sec, q, o, x, y, w, h }); rect(x, y, w, h, { lw: 0.4 }); if (label) text(x + 1.7, y + 1.85, label, Math.min(2.8, h * 0.4), { align: 'center', bold: true, color: '#333333' }); };
   const absen = (split, top) => ['Puluh', 'Satu'].forEach((t, q) => {
     const y = top + q * 10;
     text(split + 1.2, y + 3, t, 2.3);
@@ -578,6 +578,8 @@ function paperMap(img, H) {
 const SHIFTS = [];
 for (let i = -8; i <= 8; i++) for (let j = -8; j <= 8; j++) SHIFTS.push([i * 0.3, j * 0.3, (Math.abs(i) + Math.abs(j)) * 0.0036]);
 SHIFTS.sort((a, b) => a[2] - b[2]);
+/* huruf atau angka tercetak ada di pojok kiri atas kotak (lebar dan tinggi area dalam mm) */
+const GLYPH_X = 3, GLYPH_Y = 3.1;
 function readBox(s, b) {
   /* cari garis tepi kotak di sekitar posisi seharusnya (kertas tidak selalu rata) */
   let dx = 0, dy = 0, best = Infinity;
@@ -591,15 +593,18 @@ function readBox(s, b) {
     if (t < limit) { best = t / 44 + penalty; dx = ox; dy = oy; }
   }
   const inset = 1.05, N = 24;
-  let dark = 0, sideDark = 0, sideN = 0;
+  let dark = 0, inkN = 0, sideDark = 0, sideN = 0;
   for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) {
     const u = (i + 0.5) / N, v = (j + 0.5) / N;
-    const d = s(b.x + dx + inset + (b.w - 2 * inset) * u, b.y + dy + inset + (b.h - 2 * inset) * v) < 0.7;
+    const x = inset + (b.w - 2 * inset) * u, y = inset + (b.h - 2 * inset) * v;
+    if (x < GLYPH_X && y < GLYPH_Y) continue;
+    const d = s(b.x + dx + x, b.y + dy + y) < 0.7;
+    inkN++;
     if (d) dark++;
     // bidang di antara dua garis silang: hanya penuh bila kotak diarsir
     if (Math.abs(u - v) > 0.3 && Math.abs(u + v - 1) > 0.3) { sideN++; if (d) sideDark++; }
   }
-  return { ink: dark / (N * N), side: sideDark / sideN };
+  return { ink: dark / inkN, side: sideDark / sideN };
 }
 
 function classify({ ink, side }) {
