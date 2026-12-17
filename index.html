@@ -1254,7 +1254,7 @@ function normalize(d) {
   const list = Array.isArray(d.exams) ? d.exams.filter(x => x && x.exam) : d.exam ? [d] : [];
   if (!list.length) throw new Error('kosong');
   const exams = list.map(normalizeEntry);
-  return { v: 2, exams, active: exams.some(x => x.id === d.active) ? d.active : exams[0].id, logos: Array.isArray(d.logos) ? d.logos : null, sign: { ...d.sign }, backupAt: Number(d.backupAt) || 0, autoPdf: d.autoPdf !== false, autoScan: d.autoScan !== false, pin: cleanPin(d.pin), sheets: cleanSheets(d.sheets) };
+  return { v: 2, exams, active: exams.some(x => x.id === d.active) ? d.active : exams[0].id, logos: Array.isArray(d.logos) ? d.logos : null, sign: { ...d.sign }, backupAt: Number(d.backupAt) || 0, autoPdf: d.autoPdf !== false, autoScan: d.autoScan !== false, pdfKecil: d.pdfKecil !== false, pin: cleanPin(d.pin), sheets: cleanSheets(d.sheets) };
 }
 function load() {
   try { return normalize(JSON.parse(localStorage.getItem(KEY))); }
@@ -2461,11 +2461,32 @@ function studentRow(r, score, open) {
     h('span', { class: 'who' }, h('b', null, r.name || '(tanpa nama)'), h('span', { class: 'meta' }, r.kelas && h('span', null, r.kelas), todo(r).map(([cls, t]) => h('small', { class: cls }, t)))),
     h('span', { class: 'score' + (low ? ' belum-tuntas' : '') }, h('b', null, koma(score.nilai)), low ? h('small', null, 'belum tuntas') : null)));
 }
+const PDF_MAX = 200 * 1024; // batas ukuran PDF satu siswa bila "hemat ukuran" menyala
 async function arsipPages(rec, data) {
-  const e = state.exam, name = current().name, pages = [];
-  const add = async c => pages.push({ jpeg: new Uint8Array((await window.Arsip.encode(c, 0.8)).buf), w: c.width, h: c.height, fit: true });
-  if (data.front) await add(await window.Arsip.composeFront(C, e, name, rec, data.front));
-  for (const [i, p] of data.back.entries()) await add(await window.Arsip.composeBack(C, e, name, rec, p, i, data.back.length));
+  const e = state.exam, name = current().name, canvases = [];
+  if (data.front) canvases.push(await window.Arsip.composeFront(C, e, name, rec, data.front));
+  for (const [i, p] of data.back.entries()) canvases.push(await window.Arsip.composeBack(C, e, name, rec, p, i, data.back.length));
+  const pack = async (scale, q) => {
+    const out = [];
+    for (const c of canvases) {
+      let src = c;
+      if (scale < 1) {
+        src = h('canvas'); src.width = Math.max(200, Math.round(c.width * scale)); src.height = Math.max(200, Math.round(c.height * scale));
+        const x = src.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, src.width, src.height); x.imageSmoothingQuality = 'high'; x.drawImage(c, 0, 0, src.width, src.height);
+      }
+      const enc = await window.Arsip.encode(src, q);
+      out.push({ jpeg: new Uint8Array(enc.buf), w: enc.w, h: enc.h, fit: true });
+    }
+    return out;
+  };
+  if (!state.pdfKecil) return pack(1, 0.8);
+  /* perkecil bertahap sampai seluruh halaman siswa ini muat; sisakan ruang untuk struktur PDF */
+  const budget = PDF_MAX - 4096, total = pages => pages.reduce((n, pg) => n + pg.jpeg.length, 0);
+  let scale = 1, q = 0.7, pages = await pack(scale, q);
+  for (let i = 0; i < 9 && total(pages) > budget; i++) {
+    scale = Math.max(0.2, scale * Math.min(0.9, Math.sqrt(budget / total(pages)) * 0.97)); q = scale < 0.5 ? 0.55 : 0.65;
+    pages = await pack(scale, q);
+  }
   return pages;
 }
 const safeName = parts => parts.filter(Boolean).join(' ').replace(/[^\p{L}\p{N} ._-]+/gu, ' ').replace(/\s+/g, ' ').trim();
@@ -2767,6 +2788,8 @@ function viewRekap() {
         } }, 'Unduh daftar remedial (PDF)'))),
       sheetsCard(),
       h('section', { class: 'card' }, h('h2', null, 'Arsip lembar (PDF)'),
+        h('label', { class: 'check' }, h('input', { type: 'checkbox', id: 'pdfKecil', checked: state.pdfKecil, onchange: ev => { state.pdfKecil = ev.target.checked; save(); } }),
+          h('span', null, 'Hemat ukuran: PDF tiap siswa maksimal 200 KB (foto lebih kecil, tetap terbaca)')),
         h('p', { class: 'mut' }, `Lembar yang sudah diperiksa, depan dan belakang. ${e.E.length ? `${rows.filter(r => r.foto).length} dari ${rows.length} siswa sudah ada halaman belakang. ` : ''}Foto hanya tersimpan di perangkat ini, jadi unduh PDF sebagai salinan tetap.`),
         h('div', { class: 'row' }, h('button', { type: 'button', class: 'pri', id: 'arsipZip', onclick: () => zipPerStudent(rows, safeName(['PDF per siswa', current().name, rekapKelas == null ? '' : classes.get(rekapKelas)]) + '.zip') }, 'PDF per siswa (ZIP)'),
           h('button', { type: 'button', id: 'arsipAll', onclick: () => arsipPdf(rows, safeName(['arsip', current().name, rekapKelas == null ? '' : classes.get(rekapKelas)]) + '.pdf') }, 'Semua dalam satu PDF'))),
