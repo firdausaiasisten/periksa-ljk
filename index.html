@@ -2,7 +2,7 @@
 <html lang="id">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://script.google.com https://script.googleusercontent.com; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Periksa LJK</title>
 <style>
@@ -116,7 +116,7 @@ summary{min-height:44px;padding:10px 0;cursor:pointer}
 .urai details>summary{color:var(--acc);font-size:14px}
 .urai-sum{border-top:2px solid var(--line);padding-top:10px;font-weight:700}
 details.rubrik{flex:1 0 100%}
-.check{display:flex;gap:10px;align-items:center;min-height:44px;cursor:pointer}
+textarea.code{width:100%;font:12px/1.4 ui-monospace,Menlo,Consolas,monospace;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:8px;box-sizing:border-box}.sheets-status{margin:6px 0 10px}.check{display:flex;gap:10px;align-items:center;min-height:44px;cursor:pointer}
 .check input{width:22px;height:22px;min-height:0;flex:none;margin:0}
 #pdfReady span{overflow-wrap:anywhere;min-width:0}
 .ai-note,.notice{display:flex;gap:10px;align-items:center;justify-content:space-between}
@@ -1190,11 +1190,20 @@ function normalizeEntry(x) {
   return { id: x.id || uid(), name: x.name || 'Ujian 1', exam, results };
 }
 /* data: banyak ujian; data lama (satu ujian) ikut dibaca */
+const SHEETS_URL = /^https:\/\/script\.google\.com\/(a\/macros\/[^/]+\/|macros\/)s\/[A-Za-z0-9_-]+\/exec$/;
+function cleanSheets(x) {
+  x = x && typeof x === 'object' ? x : {};
+  const url = typeof x.url === 'string' && SHEETS_URL.test(x.url) ? x.url : '';
+  const last = x.last && typeof x.last === 'object' ? { at: Number(x.last.at) || 0, n: Number(x.last.n) || 0, confirmed: !!x.last.confirmed, error: typeof x.last.error === 'string' ? x.last.error : '' } : null;
+  const sent = {};
+  if (x.sent && typeof x.sent === 'object') for (const [k, v] of Object.entries(x.sent)) if (typeof v === 'string') sent[k] = v;
+  return { on: !!x.on && !!url, url, key: typeof x.key === 'string' && /^[A-Za-z0-9]{16,64}$/.test(x.key) ? x.key : '', sent, last };
+}
 function normalize(d) {
   const list = Array.isArray(d.exams) ? d.exams.filter(x => x && x.exam) : d.exam ? [d] : [];
   if (!list.length) throw new Error('kosong');
   const exams = list.map(normalizeEntry);
-  return { v: 2, exams, active: exams.some(x => x.id === d.active) ? d.active : exams[0].id, logos: Array.isArray(d.logos) ? d.logos : null, sign: { ...d.sign }, backupAt: Number(d.backupAt) || 0, autoPdf: d.autoPdf !== false };
+  return { v: 2, exams, active: exams.some(x => x.id === d.active) ? d.active : exams[0].id, logos: Array.isArray(d.logos) ? d.logos : null, sign: { ...d.sign }, backupAt: Number(d.backupAt) || 0, autoPdf: d.autoPdf !== false, sheets: cleanSheets(d.sheets) };
 }
 function load() {
   try { return normalize(JSON.parse(localStorage.getItem(KEY))); }
@@ -1205,9 +1214,145 @@ const state = load();
 const current = () => state.exams.find(x => x.id === state.active);
 /* state.exam dan state.results selalu menunjuk ujian yang aktif (tidak ikut disimpan ganda) */
 for (const k of ['exam', 'results']) Object.defineProperty(state, k, { get: () => current()[k], set: v => { current()[k] = v; } });
-function save() {
+/* ---------- sambungan ke Google Sheets (opsional, mati bawaan) ----------
+   Nilai tetap disimpan di perangkat ini. Bila dinyalakan, nilai dikirim ke Google Apps Script milik guru sendiri
+   dan ditulis ke spreadsheet guru. Baris diperbarui menurut kunci (ujian, kelas, absen), jadi kirim ulang tidak menggandakan. */
+const Sync = (() => {
+  const BATCH = 80;
+  let timer = null, running = false;
+  const fnv = str => { let x = 2166136261; for (let i = 0; i < str.length; i++) { x ^= str.charCodeAt(i); x = Math.imul(x, 16777619) >>> 0; } return x.toString(36); };
+  const pad = n => String(n).padStart(2, '0');
+  const HEAD = ['No. Absen', 'Nama', 'Kelas', 'PG', 'PG Kompleks', 'Menjodohkan', 'Isian', 'Uraian', 'Total skor', 'Skor maksimal', 'Nilai', 'Status', 'Diperiksa'];
+  function collect() {
+    const out = [];
+    for (const x of state.exams) {
+      for (const r of x.results) {
+        const e = x.exam, sc = C.score(e, r.ans), w = new Date(r.at || Date.now());
+        const v = [r.absen == null ? '' : r.absen, r.name, r.kelas, sc.A, sc.B, sc.C, sc.D, sc.E, sc.total, sc.max, sc.nilai, sc.nilai >= e.kktp ? 'Tuntas' : 'Remedial',
+          `${w.getFullYear()}-${pad(w.getMonth() + 1)}-${pad(w.getDate())} ${pad(w.getHours())}:${pad(w.getMinutes())}`];
+        const k = r.absen == null ? `${x.id}|id|${r.id}` : `${x.id}|${r.kelas.trim().toLowerCase()}|${r.absen}`;
+        out.push({ tab: x.name, k, v, hash: fnv(x.name + JSON.stringify(v)) });
+      }
+    }
+    return out;
+  }
+  const pending = () => { const S = state.sheets; return collect().filter(x => S.sent[x.k] !== x.hash); };
+  const body = rows => {
+    const tabs = new Map();
+    for (const r of rows) { if (!tabs.has(r.tab)) tabs.set(r.tab, { name: r.tab, head: HEAD, rows: [] }); tabs.get(r.tab).rows.push({ k: r.k, v: r.v }); }
+    return JSON.stringify({ key: state.sheets.key, sheets: [...tabs.values()] });
+  };
+  const HDR = { 'Content-Type': 'text/plain;charset=utf-8' };
+  /* Google tidak selalu mengizinkan jawabannya dibaca browser. Bila dibaca: terkonfirmasi. Bila tidak: terkirim, belum terkonfirmasi. */
+  async function post(text) {
+    let res;
+    try { res = await fetch(state.sheets.url, { method: 'POST', headers: HDR, body: text, credentials: 'omit' }); }
+    catch (err) {
+      await fetch(state.sheets.url, { method: 'POST', mode: 'no-cors', headers: HDR, body: text, credentials: 'omit' }); // gagal juga = tidak ada koneksi
+      return { confirmed: false };
+    }
+    let j = null;
+    try { j = await res.json(); } catch (err) { /* bukan JSON */ }
+    if (!j) return { error: 'Alamat tidak menjawab seperti kode yang disediakan. Pastikan aksesnya "Siapa saja" dan alamatnya berakhiran /exec.' };
+    if (!j.ok) return { error: j.error === 'kunci salah' ? 'Kunci tidak cocok. Tempel ulang kode terbaru ke Apps Script lalu terapkan versi baru.' : `Ditolak: ${j.error || 'tidak diketahui'}` };
+    return { confirmed: true };
+  }
+  function paint() {
+    const el = document.getElementById('sheetsStatus'); if (!el) return;
+    const S = state.sheets, n = S.on ? pending().length : 0, l = S.last;
+    const t = x => new Date(x).toLocaleString('id-ID', { dateStyle: 'medium', timeStyle: 'short' });
+    el.replaceChildren(...[
+      h('div', null, S.on ? (n ? `${n} nilai menunggu dikirim${navigator.onLine ? '' : ' (offline, akan dikirim saat online)'}.` : 'Semua nilai sudah dikirim.') : 'Belum tersambung.'),
+      l && l.at && h('div', { class: 'mut' }, `Terakhir dikirim ${t(l.at)}, ${l.n} baris. ${l.confirmed ? 'Terkonfirmasi oleh Google.' : 'Google tidak mengirim jawaban yang bisa dibaca, jadi cek spreadsheet untuk memastikan.'}`),
+      S.last && S.last.error && h('div', { class: 'warn' }, S.last.error)].filter(Boolean));
+  }
+  async function run(all) {
+    const S = state.sheets;
+    if (!S.on || running || !S.url) return;
+    if (!navigator.onLine) return paint();
+    running = true;
+    try {
+      const todo = all ? collect() : pending();
+      let sent = 0, confirmed = true;
+      for (let i = 0; i < todo.length; i += BATCH) {
+        const chunk = todo.slice(i, i + BATCH);
+        let r;
+        try { r = await post(body(chunk)); } catch (err) { break; } // belum ada koneksi: coba lagi nanti
+        if (r.error) { S.last = { at: S.last ? S.last.at : 0, n: S.last ? S.last.n : 0, confirmed: false, error: r.error }; break; }
+        for (const x of chunk) S.sent[x.k] = x.hash;
+        sent += chunk.length; confirmed = confirmed && r.confirmed;
+        S.last = { at: Date.now(), n: sent, confirmed, error: '' };
+      }
+      if (sent && !(S.last && S.last.error)) S.last = { at: Date.now(), n: sent, confirmed, error: '' };
+      save(true);
+    } finally { running = false; paint(); }
+  }
+  /* satu baris tes agar guru bisa memeriksa sambungan dengan mata */
+  async function test() {
+    const S = state.sheets; if (!S.url) return { error: 'Alamat belum diisi.' };
+    const text = JSON.stringify({ key: S.key, test: true });
+    try { return await post(text); } catch (err) { return { error: 'Tidak ada koneksi internet.' }; }
+  }
+  const kick = () => { clearTimeout(timer); timer = setTimeout(() => run(false), 2500); paint(); };
+  window.addEventListener('online', () => { if (state.sheets.on) run(false); else paint(); });
+  window.addEventListener('offline', paint);
+  setInterval(() => { if (state.sheets.on && !document.hidden && navigator.onLine && pending().length) run(false); }, 60000);
+  setTimeout(() => { if (state.sheets.on) run(false); }, 3000);
+  function script(key) {
+    return [
+      '// Periksa LJK: menerima nilai dan menulisnya ke spreadsheet ini.',
+      `var KUNCI = '${key}';`,
+      'function doGet() { return teks({ ok: true, info: "Periksa LJK siap" }); }',
+      'function teks(o) { return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON); }',
+      'function doPost(e) {',
+      '  var kunci = LockService.getScriptLock();',
+      '  try {',
+      '    var d = JSON.parse(e.postData.contents);',
+      '    if (d.key !== KUNCI) return teks({ ok: false, error: "kunci salah" });',
+      '    kunci.waitLock(20000);',
+      '    var ss = SpreadsheetApp.getActiveSpreadsheet(), n = 0;',
+      '    if (d.test) {',
+      '      var t = ss.getSheetByName("Tes sambungan") || ss.insertSheet("Tes sambungan");',
+      '      t.appendRow([new Date(), "Sambungan Periksa LJK berhasil"]);',
+      '      return teks({ ok: true, n: 1 });',
+      '    }',
+      '    (d.sheets || []).forEach(function (g) { n += tulis(ss, g); });',
+      '    return teks({ ok: true, n: n });',
+      '  } catch (err) {',
+      '    return teks({ ok: false, error: String(err) });',
+      '  } finally {',
+      '    try { kunci.releaseLock(); } catch (x) {}',
+      '  }',
+      '}',
+      'function tulis(ss, g) {',
+      '  var nama = String(g.name || "Nilai").replace(/[\\[\\]*?:\\/\\\\]/g, " ").replace(/\\s+/g, " ").trim().slice(0, 90) || "Nilai";',
+      '  var sh = ss.getSheetByName(nama) || ss.insertSheet(nama);',
+      '  var kol = g.head.length + 1;',
+      '  if (sh.getLastRow() === 0) {',
+      '    sh.getRange(1, 1, 1, kol).setValues([g.head.concat(["Kunci baris"])]).setFontWeight("bold");',
+      '    sh.setFrozenRows(1);',
+      '  }',
+      '  var teksKol = [2, 3, 13, kol];',
+      '  teksKol.forEach(function (c) { sh.getRange(2, c, Math.max(1, sh.getMaxRows() - 1), 1).setNumberFormat("@"); });',
+      '  var akhir = sh.getLastRow(), ada = {};',
+      '  if (akhir > 1) sh.getRange(2, kol, akhir - 1, 1).getValues().forEach(function (b, i) { ada[b[0]] = i + 2; });',
+      '  var baru = [];',
+      '  g.rows.forEach(function (r) {',
+      '    var isi = r.v.concat([r.k]);',
+      '    if (ada[r.k]) sh.getRange(ada[r.k], 1, 1, kol).setValues([isi]); else baru.push(isi);',
+      '  });',
+      '  if (baru.length) sh.getRange(akhir + 1, 1, baru.length, kol).setValues(baru);',
+      '  return g.rows.length;',
+      '}'].join('\n');
+  }
+  return { run, kick, test, pending, paint, script, collect };
+})();
+window.SyncSheets = Sync;
+
+function save(quiet) {
   try { localStorage.setItem(KEY, JSON.stringify(state)); storageOk = true; askPersist(); }
   catch (e) { storageOk = false; toast('Data tidak bisa disimpan di browser ini. Unduh cadangan sebelum menutup.'); }
+  if (!quiet && state.sheets.on) Sync.kick();
 }
 
 /* minta browser tidak menghapus data ini saat ruang penyimpanan menipis */
@@ -1274,7 +1419,7 @@ const unsaved = () => state.exams.reduce((t, x) => t + x.results.filter(r => (r.
 const usedLogos = () => state.logos || ((window.DEFAULT_LOGOS || []).some(Boolean) ? window.DEFAULT_LOGOS : null);
 async function downloadBackup() {
   const at = Date.now();
-  if (!await saveFile('cadangan-periksa-ljk.json', jsonBlob({ ...state, logos: usedLogos(), backupAt: at }))) return;
+  if (!await saveFile('cadangan-periksa-ljk.json', jsonBlob({ ...state, sheets: undefined, logos: usedLogos(), backupAt: at }))) return;
   state.backupAt = at; save(); render();
 }
 function backupNotice(min) {
@@ -2271,10 +2416,51 @@ function signForm() {
     h('div', { class: 'row' }, field('Nama guru', 'guru'), field('NIP guru', 'nipGuru', { inputmode: 'numeric' })),
     h('div', { class: 'row' }, field('Nama kepala sekolah', 'kepsek'), field('NIP kepala sekolah', 'nipKepsek', { inputmode: 'numeric' })));
 }
+function sheetsCard() {
+  const S = state.sheets;
+  if (!S.key) { const a = new Uint8Array(12); crypto.getRandomValues(a); S.key = Array.from(a, b => b.toString(36).padStart(2, '0')).join('').slice(0, 20).replace(/[^A-Za-z0-9]/g, 'x'); save(true); }
+  const code = Sync.script(S.key);
+  const status = h('div', { id: 'sheetsStatus', class: 'sheets-status' });
+  const urlIn = h('input', { id: 'sheetsUrl', type: 'url', inputmode: 'url', autocomplete: 'off', placeholder: 'https://script.google.com/macros/s/.../exec', value: S.url });
+  const copy = async () => {
+    const ta = document.getElementById('sheetsCode');
+    try { await navigator.clipboard.writeText(code); toast('Kode disalin.'); }
+    catch (err) { ta.focus(); ta.select(); toast(document.execCommand && document.execCommand('copy') ? 'Kode disalin.' : 'Pilih semua kode lalu salin.'); }
+  };
+  const connect = async () => {
+    const url = urlIn.value.trim();
+    if (!SHEETS_URL.test(url)) return toast('Alamat tidak sesuai. Salin alamat "Aplikasi web" yang berakhiran /exec.');
+    S.url = url; S.on = true; S.sent = {}; S.last = null; save(true);
+    const r = await Sync.test();
+    if (r.error) { S.last = { at: 0, n: 0, confirmed: false, error: r.error }; save(true); toast(r.error); return render(); }
+    toast(r.confirmed ? 'Tersambung. Mengirim nilai…' : 'Terkirim. Cek spreadsheet: tab "Tes sambungan" harus berisi satu baris.');
+    Sync.run(true); render();
+  };
+  const off = h('div', null,
+    h('p', { class: 'mut' }, 'Nilai tetap tersimpan di perangkat ini. Bila disambungkan, no. absen, nama, kelas, skor, dan nilai dikirim ke spreadsheet Google milik Anda sendiri setiap kali disimpan dan saat HP kembali online. Foto lembar tidak dikirim. Hanya dua alamat Google yang boleh dihubungi aplikasi ini. Pastikan sesuai aturan sekolah sebelum menyalakan.'),
+    h('ol', { class: 'tips' },
+      h('li', null, 'Buka spreadsheet Google yang baru (alamat sheets.new di browser).'),
+      h('li', null, 'Menu Ekstensi, pilih Apps Script. Hapus isinya, tempel kode di bawah, lalu Simpan.'),
+      h('li', null, 'Klik Terapkan, Deployment baru, jenis Aplikasi web. Jalankan sebagai: Saya. Yang memiliki akses: Siapa saja. Terapkan, lalu izinkan akses bila diminta.'),
+      h('li', null, 'Salin alamat Aplikasi web (berakhiran /exec), tempel di bawah, lalu ketuk Hubungkan.')),
+    h('textarea', { id: 'sheetsCode', class: 'code', readonly: true, rows: 7, spellcheck: 'false', onfocus: ev => ev.target.select() }, code),
+    h('div', { class: 'row' }, h('button', { type: 'button', id: 'sheetsCopy', onclick: copy }, 'Salin kode')),
+    h('label', { class: 'f' }, 'Alamat Aplikasi web', urlIn),
+    h('div', { class: 'row' }, h('button', { type: 'button', class: 'pri', id: 'sheetsConnect', onclick: connect }, 'Hubungkan')));
+  const on = h('div', null, status,
+    h('div', { class: 'row' },
+      h('button', { type: 'button', class: 'pri', id: 'sheetsNow', onclick: async () => { await Sync.run(false); toast('Selesai dicoba.'); } }, 'Kirim sekarang'),
+      h('button', { type: 'button', id: 'sheetsAll', onclick: async () => { await Sync.run(true); toast('Semua nilai dikirim ulang.'); } }, 'Kirim ulang semua'),
+      h('button', { type: 'button', id: 'sheetsTest', onclick: async () => { const r = await Sync.test(); toast(r.error || 'Baris tes dikirim. Lihat tab "Tes sambungan".'); } }, 'Kirim baris tes'),
+      h('button', { type: 'button', id: 'sheetsOff', onclick: () => { if (!confirm('Putuskan sambungan? Nilai di perangkat ini tidak terhapus, dan spreadsheet tidak diubah.')) return; S.on = false; S.url = ''; S.sent = {}; S.last = null; save(true); render(); } }, 'Putuskan')),
+    h('p', { class: 'mut' }, 'Satu tab per ujian. Mengubah nilai di aplikasi memperbarui baris yang sama. Hasil yang dihapus di aplikasi tidak dihapus dari spreadsheet. Jangan mengubah kolom "Kunci baris".'));
+  setTimeout(Sync.paint, 0);
+  return fold('sheets', 'Sambungkan ke Google Sheets (opsional)', h('span', { class: 'chip ' + (S.on ? 'ok' : '') }, S.on ? 'aktif' : 'mati'), S.on ? on : off);
+}
 function viewRekap() {
   const e = state.exam;
   if (!state.results.length) return [h('section', { class: 'card empty' }, h('h2', null, 'Belum ada nilai'), h('p', { class: 'mut' }, `Ujian "${current().name}" belum punya lembar yang diperiksa.`),
-    h('button', { type: 'button', class: 'pri', onclick: () => { tab = 'periksa'; render(); } }, 'Periksa lembar'))];
+    h('button', { type: 'button', class: 'pri', onclick: () => { tab = 'periksa'; render(); } }, 'Periksa lembar')), sheetsCard()];
   const classes = new Map();
   for (const r of state.results) { const k = r.kelas.trim().toLowerCase(); if (!classes.has(k)) classes.set(k, r.kelas.trim()); }
   if (rekapKelas != null && !classes.has(rekapKelas)) rekapKelas = null;
@@ -2330,6 +2516,7 @@ function viewRekap() {
         h('div', { class: 'row' }, h('button', { type: 'button', class: 'pri', id: 'xlsx', onclick: async () => {
         saveFile(fileName(), new Blob([window.Xlsx.recap(C, e, rows, state.sign, await logoBytes())], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
       } }, 'Unduh Excel'))),
+      sheetsCard(),
       h('section', { class: 'card' }, h('h2', null, 'Arsip lembar (PDF)'),
         h('p', { class: 'mut' }, `Lembar yang sudah diperiksa, depan dan belakang. ${e.E.length ? `${rows.filter(r => r.foto).length} dari ${rows.length} siswa sudah ada halaman belakang. ` : ''}Foto hanya tersimpan di perangkat ini, jadi unduh PDF sebagai salinan tetap.`),
         h('div', { class: 'row' }, h('button', { type: 'button', class: 'pri', id: 'arsipZip', onclick: () => zipPerStudent(rows, safeName(['PDF per siswa', current().name, rekapKelas == null ? '' : classes.get(rekapKelas)]) + '.zip') }, 'PDF per siswa (ZIP)'),
